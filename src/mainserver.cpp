@@ -160,7 +160,7 @@ String mainPage() {
           });
       }
 
-      const T_LIMIT = { caution: 30, warning: 35, danger: 40 };
+      const T_LIMIT = { caution: 30, warning: 32, danger: 35 };
 
       function renderTemperature(value) {
         const temp = document.getElementById('temp');
@@ -553,6 +553,7 @@ void main_server_task(void *pvParameters) {
   startAP();
   setupServer();
 
+  unsigned long lastNetworkReport = millis();
   while (1) {
     server.handleClient();
 
@@ -609,6 +610,20 @@ void main_server_task(void *pvParameters) {
         isAPMode = false;
         conn_state = CONN_STA_ONLY;
         Serial.println("AP closed. Station mode only.");
+      }
+    }
+
+    // USB monitor co the ket noi sau luc khoi dong, in trang thai dinh ky
+    if (millis() - lastNetworkReport >= 5000UL) {
+      lastNetworkReport = millis();
+      if (conn_state == CONN_CONNECTING) {
+        Serial.println("[WiFi] Connecting (AP+STA) to router...");
+      } else if (isAPMode) {
+        Serial.println(String("AP IP address: ") + WiFi.softAPIP().toString());
+      } else if (WiFi.status() == WL_CONNECTED) {
+        Serial.println(String("STA IP address: ") + WiFi.localIP().toString());
+      } else {
+        Serial.println("[WiFi] Station disconnected");
       }
     }
 
