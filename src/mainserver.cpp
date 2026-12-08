@@ -1,7 +1,8 @@
 #include "mainserver.h"
-#include <WiFi.h>
-#include <WebServer.h>
 #include "sensor_avg.h"
+#include <WebServer.h>
+#include <WiFi.h>
+
 bool led1_state = false;
 bool led2_state = false;
 bool isAPMode = true;
@@ -9,16 +10,28 @@ bool isAPMode = true;
 WebServer server(80);
 
 unsigned long connect_start_ms = 0;
+unsigned long ap_shutdown_start_ms = 0;
 bool connecting = false;
 
+enum WifiConnState {
+  CONN_IDLE = 0,
+  CONN_CONNECTING,
+  CONN_CONNECTED_WAIT_AP_OFF,
+  CONN_STA_ONLY,
+  CONN_FAILED
+};
 
-String mainPage()
-{
-    float temperature = 0.0;
-    float humidity = 0.0;
+WifiConnState conn_state = CONN_IDLE;
+bool connect_requested = false;
+bool status_fetched_by_client = false;
+String sta_ip_str = "";
 
-    const char *humidityLevel = "";
-    bool hasAverage = getAverage(&temperature, &humidity, &humidityLevel);
+String mainPage() {
+  float temperature = 0.0;
+  float humidity = 0.0;
+
+  const char *humidityLevel = "";
+  bool hasAverage = getAverage(&temperature, &humidity, &humidityLevel);
   String led1 = led1_state ? "ON" : "OFF";
   String led2 = led2_state ? "ON" : "OFF";
 
@@ -116,15 +129,15 @@ String mainPage()
       <h1>📊 ESP32 Dashboard</h1>
       <div class="sensor">
         🌡️ Nhiệt độ (TB của 10): <span id="temp">)rawliteral" +
-(hasAverage ? String(temperature, 2) : String("--")) +
-R"rawliteral(</span> &deg;C
+         (hasAverage ? String(temperature, 2) : String("--")) +
+         R"rawliteral(</span> &deg;C
         <span id="temp_level"></span>
       </div>
       <div class="sensor">
        💧 Độ ẩm (TB của 10): <span id="hum" data-level=")rawliteral" +
-String(humidityLevel) + R"rawliteral(">)rawliteral" +
-(hasAverage ? String(humidity, 2) : String("--")) +
-R"rawliteral(</span> %
+         String(humidityLevel) + R"rawliteral(">)rawliteral" +
+         (hasAverage ? String(humidity, 2) : String("--")) +
+         R"rawliteral(</span> %
       </div>
 
       <div>
@@ -217,8 +230,7 @@ R"rawliteral(</span> %
   )rawliteral";
 }
 
-String settingsPage()
-{
+String settingsPage() {
   return R"rawliteral(
   <!DOCTYPE html>
   <html lang="vi">
@@ -327,14 +339,69 @@ String settingsPage()
     </div>
 
     <script>
+      let pollTimer = null;
+
       document.getElementById('wifiForm').onsubmit = function(e){
         e.preventDefault();
-        let ssid = document.getElementById('ssid').value;
-        let pass = document.getElementById('pass').value;
-        fetch('/connect?ssid='+encodeURIComponent(ssid)+'&pass='+encodeURIComponent(pass))
-          .then(r=>r.text())
-          .then(msg=>{
-            document.getElementById('msg').innerText = msg;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+
+        const ssid = document.getElementById('ssid').value.trim();
+        const pass = document.getElementById('pass').value;
+        const msgEl = document.getElementById('msg');
+        const btn = this.querySelector('button[type="submit"]');
+
+        btn.disabled = true;
+        msgEl.style.color = '#ffffff';
+        msgEl.innerText = 'Đang kết nối tới ' + ssid + '... (giữ kết nối AP để nhận kết quả)';
+
+        const startMs = Date.now();
+
+        fetch('/connect?ssid=' + encodeURIComponent(ssid) + '&pass=' + encodeURIComponent(pass))
+          .then(r => {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.text();
+          })
+          .then(() => {
+            pollTimer = setInterval(() => {
+              if (Date.now() - startMs > 20000) {
+                clearInterval(pollTimer);
+                pollTimer = null;
+                btn.disabled = false;
+                msgEl.style.color = '#FF4D4D';
+                msgEl.innerText = '❌ Hết thời gian chờ phản hồi từ ESP32.';
+                return;
+              }
+
+              fetch('/connect_status')
+                .then(r => r.json())
+                .then(d => {
+                  if (d.state === 'connected') {
+                    clearInterval(pollTimer);
+                    pollTimer = null;
+                    btn.disabled = false;
+                    msgEl.style.color = '#00FFCC';
+                    msgEl.innerText = '✅ Đã kết nối! IP mới: ' + d.ip +
+                      ' (AP sẽ tắt sau giây lát; hãy chuyển sang Wi-Fi router để mở http://' + d.ip + ')';
+                  } else if (d.state === 'failed') {
+                    clearInterval(pollTimer);
+                    pollTimer = null;
+                    btn.disabled = false;
+                    msgEl.style.color = '#FFE066';
+                    msgEl.innerText = '❌ Kết nối thất bại! Kiểm tra lại SSID/mật khẩu (Wi-Fi phải là 2,4 GHz).';
+                  }
+                })
+                .catch(() => {
+                  // Bo qua loi tam thoi khi ESP32 dong bo kenh Wi-Fi voi router
+                });
+            }, 1000);
+          })
+          .catch(() => {
+            btn.disabled = false;
+            msgEl.style.color = '#FF4D4D';
+            msgEl.innerText = '❌ Không gửi được yêu cầu tới ESP32.';
           });
       };
     </script>
@@ -346,164 +413,205 @@ String settingsPage()
 // ========== Handlers ==========
 void handleRoot() { server.send(200, "text/html", mainPage()); }
 
+void handleToggle() {
+  int led = server.arg("led").toInt();
 
-void handleToggle()
-{
-    int led = server.arg("led").toInt();
+  if (led == 1) {
+    led1_state = !led1_state;
 
-    if (led == 1)
-    {
-        led1_state = !led1_state;
+    digitalWrite(LED1_PIN, led1_state ? HIGH : LOW);
+  } else if (led == 2) {
+    led2_state = !led2_state;
 
-        digitalWrite(LED1_PIN, led1_state ? HIGH : LOW);
-    }
-    else if (led == 2)
-    {
-        led2_state = !led2_state;
+    neopixelWrite(LED2_NEOPIXEL_PIN, 0, led2_state ? 32 : 0, 0);
+  }
 
-        rgbLedWrite(LED2_NEOPIXEL_PIN, 0, led2_state ? 32 : 0, 0);
-    }
+  server.send(200, "application/json",
+              "{\"led1\":\"" + String(led1_state ? "ON" : "OFF") +
+                  "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
+}
 
+void handleSensors() {
+  float t;
+  float h;
+  const char *humidityLevel;
+
+  if (!getAverage(&t, &h, &humidityLevel)) {
     server.send(200, "application/json",
-                "{\"led1\":\"" + String(led1_state ? "ON" : "OFF") +
-                "\",\"led2\":\"" + String(led2_state ? "ON" : "OFF") + "\"}");
+                "{\"temp\":null,\"hum\":null,\"hum_level\":null}");
+    return;
+  }
+
+  String json = "{\"temp\":" + String(t, 2) + ",\"hum\":" + String(h, 2) +
+                ",\"hum_level\":\"" + humidityLevel + "\"}";
+
+  server.send(200, "application/json", json);
 }
-
-
-void handleSensors()
-{
-    float t;
-    float h;
-    const char *humidityLevel;
-
-    if (!getAverage(&t, &h, &humidityLevel))
-    {
-        server.send(200, "application/json",
-                    "{\"temp\":null,\"hum\":null,\"hum_level\":null}");
-        return;
-    }
-
-    String json = "{\"temp\":" + String(t, 2) +
-                  ",\"hum\":" + String(h, 2) +
-                  ",\"hum_level\":\"" + humidityLevel + "\"}";
-
-    server.send(200, "application/json", json);
-}
-
-
 
 void handleSettings() { server.send(200, "text/html", settingsPage()); }
 
-void handleConnect()
-{
-  wifi_ssid = server.arg("ssid");
+void handleConnect() {
+  String req_ssid = server.arg("ssid");
+  if (req_ssid.isEmpty()) {
+    server.send(400, "application/json",
+                "{\"status\":\"error\",\"message\":\"Empty SSID\"}");
+    return;
+  }
+
+  wifi_ssid = req_ssid;
   wifi_password = server.arg("pass");
-  server.send(200, "text/plain", "Connecting....");
-  isAPMode = false;
+  sta_ip_str = "";
+  status_fetched_by_client = false;
+  conn_state = CONN_CONNECTING;
   connecting = true;
-  connect_start_ms = millis();
-  connectToWiFi();
+  connect_requested = true;
+
+  server.send(200, "application/json", "{\"status\":\"connecting\"}");
+}
+
+void handleConnectStatus() {
+  const char *stateStr = "idle";
+  switch (conn_state) {
+  case CONN_CONNECTING:
+    stateStr = "connecting";
+    break;
+  case CONN_CONNECTED_WAIT_AP_OFF:
+  case CONN_STA_ONLY:
+    stateStr = "connected";
+    status_fetched_by_client = true;
+    break;
+  case CONN_FAILED:
+    stateStr = "failed";
+    break;
+  default:
+    stateStr = "idle";
+    break;
+  }
+
+  String json =
+      "{\"state\":\"" + String(stateStr) + "\",\"ip\":\"" + sta_ip_str + "\"}";
+  server.send(200, "application/json", json);
 }
 
 // ========== WiFi ==========
-void setupServer()
-{
+void setupServer() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/toggle", HTTP_GET, handleToggle);
   server.on("/sensors", HTTP_GET, handleSensors);
   server.on("/settings", HTTP_GET, handleSettings);
   server.on("/connect", HTTP_GET, handleConnect);
+  server.on("/connect_status", HTTP_GET, handleConnectStatus);
   server.begin();
 }
 
+void startAP() {
+  if (conn_state != CONN_IDLE) {
+    WiFi.disconnect(false);
+  }
+  WiFi.mode(WIFI_AP);
 
-void startAP()
-{
-    WiFi.mode(WIFI_AP);
+  if (!WiFi.softAP(ssid.c_str(), password.c_str())) {
+    Serial.println("softAP failed (password >= 8?)");
+  }
 
-    if (!WiFi.softAP(ssid.c_str(), password.c_str()))
-    {
-        Serial.println("softAP failed (password >= 8?)");
-    }
+  Serial.print("AP IP address: ");
+  Serial.println(WiFi.softAPIP());
 
-    Serial.print("AP IP address: ");
-    Serial.println(WiFi.softAPIP());
-
-    isAPMode = true;
-    connecting = false;
-    isWifiConnected = false;
+  isAPMode = true;
+  connecting = false;
+  connect_requested = false;
+  isWifiConnected = false;
+  status_fetched_by_client = false;
+  sta_ip_str = "";
+  conn_state = CONN_IDLE;
 }
 
+void connectToWiFi() {
+  // Giu AP hoat dong song song voi STA trong luc thu ket noi
+  WiFi.mode(WIFI_AP_STA);
+  if (WiFi.softAPIP() == IPAddress(0, 0, 0, 0)) {
+    WiFi.softAP(ssid.c_str(), password.c_str());
+  }
 
-void connectToWiFi()
-{
-    WiFi.mode(WIFI_STA);
+  if (wifi_password.isEmpty()) {
+    WiFi.begin(wifi_ssid.c_str());
+  } else {
+    WiFi.begin(wifi_ssid.c_str(), wifi_password.c_str());
+  }
 
-    if (wifi_password.isEmpty())
-    {
-        WiFi.begin(wifi_ssid.c_str());
-    }
-    else
-    {
-        WiFi.begin(wifi_ssid.c_str(),
-                   wifi_password.c_str());
-    }
-
-    Serial.print("Connecting to: ");
-    Serial.println(wifi_ssid);
+  Serial.print("Connecting (AP+STA) to: ");
+  Serial.println(wifi_ssid);
 }
-
 
 // ========== Main task ==========
 
-void main_server_task(void *pvParameters)
-{
-    pinMode(BOOT_PIN, INPUT_PULLUP);
-    pinMode(LED1_PIN, OUTPUT);
-    rgbLedWrite(LED2_NEOPIXEL_PIN, 0, 0, 0);
+void main_server_task(void *pvParameters) {
+  pinMode(BOOT_PIN, INPUT_PULLUP);
+  pinMode(LED1_PIN, OUTPUT);
+  neopixelWrite(LED2_NEOPIXEL_PIN, 0, 0, 0);
 
-    startAP();
-    setupServer();
+  startAP();
+  setupServer();
 
-    while (1)
-    {
-        server.handleClient();
+  while (1) {
+    server.handleClient();
 
-        // Nhan BOOT de quay ve AP
-        if (digitalRead(BOOT_PIN) == LOW)
-        {
-            vTaskDelay(pdMS_TO_TICKS(100));
+    // Nhan BOOT de quay ve AP
+    if (digitalRead(BOOT_PIN) == LOW) {
+      vTaskDelay(pdMS_TO_TICKS(50));
 
-            if (digitalRead(BOOT_PIN) == LOW && !isAPMode)
-            {
-                startAP();
-            }
-        }
-
-        // Kiem tra qua trinh ket noi Wi-Fi
-        if (connecting)
-        {
-            if (WiFi.status() == WL_CONNECTED)
-            {
-                Serial.print("STA IP address: ");
-                Serial.println(WiFi.localIP());
-
-                isWifiConnected = true;
-
-                // Thong bao ket noi san sang
-                xSemaphoreGive(xBinarySemaphoreInternet);
-
-                isAPMode = false;
-                connecting = false;
-            }
-            else if (millis() - connect_start_ms > 10000)
-            {
-                Serial.println("WiFi connect failed! Back to AP.");
-
-                startAP();
-            }
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(20));
+      if (digitalRead(BOOT_PIN) == LOW &&
+          (!isAPMode || conn_state != CONN_IDLE)) {
+        Serial.println("[BOOT] Back to AP mode.");
+        startAP();
+      }
     }
+
+    // Xu ly yeu cau ket noi tu /connect trong main_server_task
+    if (connect_requested) {
+      connect_requested = false;
+      connect_start_ms = millis();
+      connectToWiFi();
+    }
+
+    // May trang thai ket noi Wi-Fi
+    if (conn_state == CONN_CONNECTING) {
+      if (WiFi.status() == WL_CONNECTED) {
+        sta_ip_str = WiFi.localIP().toString();
+        Serial.print("STA IP address: ");
+        Serial.println(sta_ip_str);
+
+        isWifiConnected = true;
+        xSemaphoreGive(xBinarySemaphoreInternet);
+
+        connecting = false;
+        conn_state = CONN_CONNECTED_WAIT_AP_OFF;
+        ap_shutdown_start_ms = millis();
+      } else if (millis() - connect_start_ms > 10000) {
+        Serial.println("WiFi connect failed! Keeping AP active.");
+        WiFi.disconnect(false);
+        WiFi.mode(WIFI_AP);
+        if (WiFi.softAPIP() == IPAddress(0, 0, 0, 0)) {
+          WiFi.softAP(ssid.c_str(), password.c_str());
+        }
+
+        isAPMode = true;
+        connecting = false;
+        isWifiConnected = false;
+        sta_ip_str = "";
+        conn_state = CONN_FAILED;
+      }
+    } else if (conn_state == CONN_CONNECTED_WAIT_AP_OFF) {
+      unsigned long elapsed = millis() - ap_shutdown_start_ms;
+      if ((status_fetched_by_client && elapsed >= 1500) || elapsed >= 6000) {
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+        isAPMode = false;
+        conn_state = CONN_STA_ONLY;
+        Serial.println("AP closed. Station mode only.");
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
 }
