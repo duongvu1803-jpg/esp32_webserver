@@ -361,7 +361,7 @@ void handleToggle()
     {
         led2_state = !led2_state;
 
-        digitalWrite(LED2_PIN, led2_state ? HIGH : LOW);
+        rgbLedWrite(LED2_NEOPIXEL_PIN, 0, led2_state ? 32 : 0, 0);
     }
 
     server.send(200, "application/json",
@@ -460,7 +460,7 @@ void main_server_task(void *pvParameters)
 {
     pinMode(BOOT_PIN, INPUT_PULLUP);
     pinMode(LED1_PIN, OUTPUT);
-    pinMode(LED2_PIN, OUTPUT);
+    rgbLedWrite(LED2_NEOPIXEL_PIN, 0, 0, 0);
 
     startAP();
     setupServer();

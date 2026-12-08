@@ -72,8 +72,9 @@ void setup()
     xTaskCreate(internet_task, "internet",
                 4096, NULL, 1, NULL);
 
+    // Formatting floating-point sensor readings uses additional stack.
     xTaskCreate(sensor_task, "sensor",
-                2048, NULL, 1, NULL);
+                4096, NULL, 1, NULL);
 }
 
 void loop()
