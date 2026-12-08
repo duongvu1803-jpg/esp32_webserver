@@ -1,4 +1,7 @@
 
+#include <DHT20.h>
+#include <Wire.h>
+
 #include "global.h"
 #include "mainserver.h"
 #include "sensor_avg.h"
@@ -18,11 +21,43 @@ void internet_task(void *pvParameters)
 
 void sensor_task(void *pvParameters)
 {
+    // YoloUNO I2C connector.
+    constexpr int sdaPin = 11;
+    constexpr int sclPin = 12;
+    if (!Wire.begin(sdaPin, sclPin))
+    {
+        Serial.println("[DHT20] Could not initialize I2C");
+        vTaskDelete(nullptr);
+        return;
+    }
+
+    DHT20 sensor(&Wire);
+    bool sensorReady = false;
+    TickType_t lastWake = xTaskGetTickCount();
     while (1)
     {
-        // Tao gia tri cam bien tho
-        glob_temperature = 28.0 + random(0, 300) / 100.0;
-        glob_humidity = 60.0 + random(0, 500) / 100.0;
+        vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(2000));
+
+        if (!sensorReady)
+        {
+            sensorReady = sensor.begin();
+            if (!sensorReady)
+            {
+                Serial.println("[DHT20] Sensor not detected at I2C address 0x38");
+                continue;
+            }
+        }
+
+        const int status = sensor.read();
+        if (status != DHT20_OK)
+        {
+            Serial.printf("[DHT20] Read failed (%d)\n", status);
+            sensorReady = false;
+            continue;
+        }
+
+        glob_temperature = sensor.getTemperature();
+        glob_humidity = sensor.getHumidity();
 
         // Bai 1: Them mau vao bo dem vong
         addSample(glob_temperature, glob_humidity);
@@ -42,8 +77,6 @@ void sensor_task(void *pvParameters)
                 h_avg
             );
         }
-
-        vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
 
